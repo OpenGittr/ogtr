@@ -88,3 +88,19 @@ func TestFromContext_Default(t *testing.T) {
 	assert.Equal(t, DirectReferrer, env.Referrer)
 	assert.Empty(t, env.IP)
 }
+
+func TestForwardedForPrefersRealIP(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/abc", nil)
+	r.Header.Set("X-Forwarded-For", "1.2.3.4, 49.205.200.190") // 1.2.3.4 forged by the client
+	r.Header.Set("X-Real-IP", "49.205.200.190")
+
+	if got := clientIP(forwardedFor(r), r.RemoteAddr); got != "49.205.200.190" {
+		t.Fatalf("got %q, want the X-Real-IP address", got)
+	}
+
+	r.Header.Del("X-Real-IP")
+
+	if got := clientIP(forwardedFor(r), r.RemoteAddr); got != "1.2.3.4" {
+		t.Fatalf("without X-Real-IP got %q, want previous behaviour (first X-Forwarded-For hop)", got)
+	}
+}

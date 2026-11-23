@@ -2,8 +2,10 @@ package visitor
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"regexp"
+	"strings"
 
 	gofrHTTP "gofr.dev/pkg/gofr/http"
 )
@@ -60,7 +62,7 @@ func Middleware() gofrHTTP.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if isResolveRequest(r) || isRootRequest(r) || isReportRequest(r) {
-				env := Build(r.UserAgent(), r.Referer(), r.Header.Get("X-Forwarded-For"), r.RemoteAddr)
+				env := Build(r.UserAgent(), r.Referer(), forwardedFor(r), r.RemoteAddr)
 				env.Host = r.Host
 				r = r.WithContext(ContextWithEnv(r.Context(), env))
 			}
@@ -81,4 +83,16 @@ func isRootRequest(r *http.Request) bool {
 
 func isReportRequest(r *http.Request) bool {
 	return r.Method == http.MethodPost && r.URL.Path == "/api/v1/report"
+}
+
+// forwardedFor picks the client address to trust. X-Real-IP, when present, is set by the
+// reverse proxy (ingress-nginx) from the TCP peer and can't be forged by the client, so it
+// wins. Otherwise fall back to X-Forwarded-For (whose left-most entry a client can forge;
+// deployments should run behind a proxy that sets X-Real-IP).
+func forwardedFor(r *http.Request) string {
+	if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(ip) != nil {
+		return ip
+	}
+
+	return r.Header.Get("X-Forwarded-For")
 }
