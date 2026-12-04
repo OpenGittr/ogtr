@@ -1,8 +1,10 @@
-// Org-level UTM analysis (phase 5, FEATURES.md §6.3): click counts grouped by
-// utm_source / utm_medium / utm_campaign, each broken down per link.
+// Org-level UTM analysis (phase 5, FEATURES.md §6.3). The API returns one row
+// per (utm value, link); this page groups them by value so each dimension
+// answers "how many clicks came from X" first, with the per-link split one
+// click away.
 
-import { useCallback, useEffect, useState } from "react";
-import { Link as RouterLink } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link as RouterLink, useSearchParams } from "react-router-dom";
 
 import { ApiError, LIMIT_REACHED, endpoints } from "../lib/api";
 import { limitNoticeAction } from "../ext";
@@ -17,74 +19,226 @@ import {
   emptyIconPaths,
 } from "../components/ui";
 
-const SECTIONS: { key: keyof UTMAnalysis; title: string; utmHeader: string; blurb: string }[] = [
+type DimensionKey = "source" | "medium" | "campaign";
+
+const DIMENSIONS: {
+  key: DimensionKey;
+  label: string;
+  blurb: string;
+  empty: string;
+}[] = [
   {
-    key: "source_analysis",
-    title: "By source",
-    utmHeader: "utm_source",
-    blurb: "Where clicks come from — explicit tags or referrer-derived auto-tags.",
+    key: "source",
+    label: "Source",
+    blurb: "Where clicks come from: the link's utm_source, or the referring site when it has none.",
+    empty: "No source data yet.",
   },
   {
-    key: "medium_analysis",
-    title: "By medium",
-    utmHeader: "utm_medium",
-    blurb: "How clicks arrive — explicit tags or device-derived auto-tags.",
+    key: "medium",
+    label: "Medium",
+    blurb: "How clicks arrive: the link's utm_medium, or the visitor's device when it has none.",
+    empty: "No medium data yet.",
   },
   {
-    key: "campaign_analysis",
-    title: "By campaign",
-    utmHeader: "utm_campaign",
-    blurb: "Clicks on links tagged with an explicit campaign.",
+    key: "campaign",
+    label: "Campaign",
+    blurb: "Clicks on links tagged with an explicit utm_campaign.",
+    empty: "No links carry a utm_campaign yet. Add one when creating a link to compare campaigns here.",
   },
 ];
 
-function UTMTable({ rows, utmHeader }: { rows: UTMCount[]; utmHeader: string }) {
-  if (rows.length === 0) {
-    return (
-      <p className="py-6 text-center text-sm text-slate-400 dark:text-slate-500" data-testid="utm-empty">
-        No {utmHeader} data yet.
-      </p>
-    );
+/** Rows shown per dimension before "Show all". */
+const COLLAPSED_ROWS = 10;
+
+/** Device-derived medium auto-tags are stored as "referrer by <Device>". */
+const AUTO_MEDIUM_PREFIX = "referrer by ";
+
+interface LinkClicks {
+  linkId: number;
+  code: string;
+  url: string;
+  clicks: number;
+}
+
+interface ValueGroup {
+  value: string;
+  clicks: number;
+  links: LinkClicks[];
+}
+
+/** Groups (value, link) rows by value, both levels sorted by clicks desc. */
+function groupByValue(rows: UTMCount[]): ValueGroup[] {
+  const groups = new Map<string, ValueGroup>();
+
+  for (const r of rows) {
+    const g = groups.get(r.utm_value) ?? { value: r.utm_value, clicks: 0, links: [] };
+    g.clicks += r.clicks;
+    g.links.push({ linkId: r.link_id, code: r.code, url: r.url, clicks: r.clicks });
+    groups.set(r.utm_value, g);
   }
 
+  const sorted = [...groups.values()].sort((a, b) => b.clicks - a.clicks || a.value.localeCompare(b.value));
+  for (const g of sorted) g.links.sort((a, b) => b.clicks - a.clicks);
+
+  return sorted;
+}
+
+/** Display form of a value; device auto-tags read as the device name. */
+function displayValue(dimension: DimensionKey, value: string): { label: string; auto: boolean } {
+  if (dimension === "medium" && value.startsWith(AUTO_MEDIUM_PREFIX)) {
+    return { label: value.slice(AUTO_MEDIUM_PREFIX.length), auto: true };
+  }
+
+  return { label: value, auto: false };
+}
+
+/** Destination without scheme, "www." or query string — enough to recognise it. */
+function shortDestination(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const path = u.pathname === "/" ? "" : u.pathname.replace(/\/$/, "");
+
+    return u.hostname.replace(/^www\./, "") + path;
+  } catch {
+    return raw;
+  }
+}
+
+function percent(part: number, total: number): string {
+  if (total === 0) return "0%";
+  const p = (part / total) * 100;
+
+  return p > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`;
+}
+
+function formatNumber(n: number): string {
+  return n.toLocaleString();
+}
+
+function StatTile({ label, value, detail }: { label: string; value: string; detail?: string }) {
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">
-            <th className="py-2 pr-4">{utmHeader}</th>
-            <th className="py-2 pr-4">Link</th>
-            <th className="py-2 text-right">Clicks</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr
-              key={`${r.utm_value}-${r.link_id}`}
-              className="border-b border-slate-100 dark:border-slate-800 last:border-0"
-            >
-              <td className="py-2 pr-4">
-                <span className="rounded-full bg-indigo-50 dark:bg-indigo-500/10 px-2 py-0.5 text-xs font-medium text-indigo-700 dark:text-indigo-300 ring-1 ring-inset ring-indigo-200 dark:ring-indigo-500/30">
-                  {r.utm_value}
-                </span>
-              </td>
-              <td className="max-w-0 py-2 pr-4">
+    <div className="min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 shadow-sm">
+      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{label}</p>
+      <p className="mt-1 truncate text-lg font-semibold text-slate-900 dark:text-white" title={value}>
+        {value}
+      </p>
+      {detail && <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{detail}</p>}
+    </div>
+  );
+}
+
+function AutoBadge() {
+  return (
+    <span
+      className="ml-2 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400 ring-1 ring-inset ring-slate-200 dark:ring-slate-700"
+      title="Derived automatically from the visitor's device"
+    >
+      auto
+    </span>
+  );
+}
+
+function ShareBar({ share }: { share: number }) {
+  return (
+    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800" aria-hidden="true">
+      <div
+        className="h-full rounded-full bg-indigo-500 dark:bg-indigo-400"
+        style={{ width: `${Math.max(share * 100, 1)}%` }}
+      />
+    </div>
+  );
+}
+
+function GroupRow({
+  dimension,
+  group,
+  total,
+  expanded,
+  onToggle,
+}: {
+  dimension: DimensionKey;
+  group: ValueGroup;
+  total: number;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const { label, auto } = displayValue(dimension, group.value);
+  const linkCount = group.links.length;
+
+  return (
+    <li className="border-b border-slate-100 dark:border-slate-800 last:border-0">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={expanded}
+        className="grid w-full grid-cols-[1fr_auto] items-center gap-x-4 gap-y-1.5 px-1 py-3 text-left transition hover:bg-slate-50 dark:hover:bg-slate-800/40 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_5rem_4rem] sm:px-2"
+        data-testid="utm-group-row"
+      >
+        <span className="flex min-w-0 items-center">
+          <svg
+            className={`mr-2 h-4 w-4 shrink-0 text-slate-400 transition-transform ${expanded ? "rotate-90" : ""}`}
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            aria-hidden="true"
+          >
+            <path
+              fillRule="evenodd"
+              d="M7.21 14.77a.75.75 0 0 1 .02-1.06L11.168 10 7.23 6.29a.75.75 0 1 1 1.04-1.08l4.5 4.25a.75.75 0 0 1 0 1.08l-4.5 4.25a.75.75 0 0 1-1.06-.02Z"
+              clipRule="evenodd"
+            />
+          </svg>
+          <span className="truncate font-medium text-slate-900 dark:text-white" title={group.value}>
+            {label}
+          </span>
+          {auto && <AutoBadge />}
+        </span>
+
+        {/* Share: bar on its own row on mobile, a column from sm up */}
+        <span className="col-span-2 flex items-center gap-3 pl-6 sm:col-span-1 sm:col-start-2 sm:row-start-1 sm:pl-0">
+          <ShareBar share={total === 0 ? 0 : group.clicks / total} />
+          <span className="w-9 shrink-0 text-right text-xs tabular-nums text-slate-500 dark:text-slate-400">
+            {percent(group.clicks, total)}
+          </span>
+        </span>
+
+        <span className="col-start-2 row-start-1 text-right font-semibold tabular-nums text-slate-900 dark:text-white sm:col-start-3">
+          {formatNumber(group.clicks)}
+        </span>
+
+        <span className="hidden text-right text-xs tabular-nums text-slate-500 dark:text-slate-400 sm:block">
+          {linkCount} {linkCount === 1 ? "link" : "links"}
+        </span>
+      </button>
+
+      {expanded && (
+        <ul
+          className="mb-3 ml-7 space-y-px overflow-hidden rounded-lg bg-slate-50 dark:bg-slate-800/40 sm:ml-8"
+          data-testid="utm-group-links"
+        >
+          {group.links.map((l) => (
+            <li key={l.linkId} className="flex items-center gap-3 px-3 py-2 text-sm">
+              <div className="min-w-0 flex-1">
                 <RouterLink
-                  to={`/links/${r.link_id}`}
+                  to={`/links/${l.linkId}`}
                   className="font-mono text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:text-indigo-500"
                 >
-                  /{r.code}
+                  /{l.code}
                 </RouterLink>
-                <p className="truncate text-xs text-slate-400 dark:text-slate-500" title={r.url}>
-                  {r.url}
+                <p className="truncate text-xs text-slate-500 dark:text-slate-400" title={l.url}>
+                  {shortDestination(l.url)}
                 </p>
-              </td>
-              <td className="py-2 text-right tabular-nums font-medium text-slate-900 dark:text-white">{r.clicks}</td>
-            </tr>
+              </div>
+              <span className="shrink-0 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                {percent(l.clicks, group.clicks)}
+              </span>
+              <span className="w-12 shrink-0 text-right tabular-nums font-medium text-slate-900 dark:text-white">
+                {formatNumber(l.clicks)}
+              </span>
+            </li>
           ))}
-        </tbody>
-      </table>
-    </div>
+        </ul>
+      )}
+    </li>
   );
 }
 
@@ -97,6 +251,30 @@ export default function AnalyticsPage() {
   // LIMIT_REACHED (analytics viewing gated by the deployment's policy): the
   // server's message, shown verbatim as a notice in place of the tables.
   const [limitNotice, setLimitNotice] = useState("");
+
+  // The selected dimension lives in the URL (?by=medium) so it survives
+  // reloads and can be shared.
+  const [params, setParams] = useSearchParams();
+  const byParam = params.get("by");
+  const dimension: DimensionKey = DIMENSIONS.some((d) => d.key === byParam) ? (byParam as DimensionKey) : "source";
+
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [showAll, setShowAll] = useState(false);
+
+  const selectDimension = (key: DimensionKey) => {
+    setParams(key === "source" ? {} : { by: key }, { replace: true });
+    setExpanded(new Set());
+    setShowAll(false);
+  };
+
+  const toggle = (value: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(value)) next.delete(value);
+      else next.add(value);
+
+      return next;
+    });
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -122,23 +300,48 @@ export default function AnalyticsPage() {
     void load();
   }, [load]);
 
+  const grouped = useMemo((): Record<DimensionKey, ValueGroup[]> | null => {
+    if (!analysis) return null;
+
+    return {
+      source: groupByValue(analysis.source_analysis),
+      medium: groupByValue(analysis.medium_analysis),
+      campaign: groupByValue(analysis.campaign_analysis),
+    };
+  }, [analysis]);
+
   if (loading) return <PageLoader />;
 
   const allEmpty =
-    analysis !== null &&
-    analysis.source_analysis.length === 0 &&
-    analysis.medium_analysis.length === 0 &&
-    analysis.campaign_analysis.length === 0;
+    grouped !== null && grouped.source.length === 0 && grouped.medium.length === 0 && grouped.campaign.length === 0;
+
+  const sum = (gs: ValueGroup[]) => gs.reduce((n, g) => n + g.clicks, 0);
+
+  // Every click gets a source (explicit or auto-tagged), so the source total
+  // is the page's click total; campaign covers only explicitly tagged links.
+  const totalClicks = grouped ? sum(grouped.source) : 0;
+
+  const topOf = (key: DimensionKey): { value: string; detail?: string } => {
+    const gs = grouped?.[key] ?? [];
+    const top = gs[0];
+    if (!top) return { value: "—" };
+
+    return {
+      value: displayValue(key, top.value).label,
+      detail: `${formatNumber(top.clicks)} clicks · ${percent(top.clicks, sum(gs))}`,
+    };
+  };
+
+  const dim = DIMENSIONS.find((d) => d.key === dimension) ?? DIMENSIONS[0];
+  const groups = grouped?.[dimension] ?? [];
+  const dimTotal = sum(groups);
+  const visible = showAll ? groups : groups.slice(0, COLLAPSED_ROWS);
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-900 dark:text-white">Analytics</h1>
-        <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
-          UTM campaign performance across your links. Per-link click charts live on each link's
-          detail page.
-        </p>
-      </div>
+      <p className="text-sm text-slate-500 dark:text-slate-400">
+        Clicks across your links, grouped by UTM tag. Per-link click charts live on each link's detail page.
+      </p>
 
       {error && <ErrorBanner message={error} onRetry={() => void load()} />}
       {limitNotice && <NoticeBanner message={limitNotice} action={limitNoticeAction} />}
@@ -162,20 +365,85 @@ export default function AnalyticsPage() {
         </div>
       )}
 
-      {analysis && !allEmpty && (
-        <div className="grid gap-6 xl:grid-cols-3">
-          {SECTIONS.map((s) => (
-            <section
-              key={s.key}
-              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm sm:p-6"
-              data-testid={`utm-section-${s.key}`}
-            >
-              <h2 className="text-base font-semibold text-slate-900 dark:text-white">{s.title}</h2>
-              <p className="mt-0.5 mb-3 text-xs text-slate-500 dark:text-slate-400">{s.blurb}</p>
-              <UTMTable rows={analysis[s.key]} utmHeader={s.utmHeader} />
-            </section>
-          ))}
-        </div>
+      {grouped && !allEmpty && (
+        <>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" data-testid="utm-summary">
+            <StatTile label="Clicks" value={formatNumber(totalClicks)} />
+            <StatTile label="Top source" {...topOf("source")} />
+            <StatTile label="Top medium" {...topOf("medium")} />
+            <StatTile label="Top campaign" {...topOf("campaign")} />
+          </div>
+
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm sm:p-6">
+            <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Group clicks by">
+              {DIMENSIONS.map((d) => (
+                <button
+                  key={d.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={dimension === d.key}
+                  onClick={() => selectDimension(d.key)}
+                  className={`rounded-full px-3 py-1 text-xs font-medium ring-1 ring-inset transition ${
+                    dimension === d.key
+                      ? "bg-indigo-600 text-white ring-indigo-600"
+                      : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 ring-slate-200 dark:ring-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                  }`}
+                  data-testid={`utm-tab-${d.key}`}
+                >
+                  {d.label}
+                  <span
+                    className={`ml-1.5 tabular-nums ${
+                      dimension === d.key ? "text-indigo-100" : "text-slate-400 dark:text-slate-500"
+                    }`}
+                  >
+                    {grouped[d.key].length}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">{dim.blurb}</p>
+
+            {groups.length === 0 ? (
+              <p className="py-10 text-center text-sm text-slate-500 dark:text-slate-400" data-testid="utm-empty">
+                {dim.empty}
+              </p>
+            ) : (
+              <>
+                <div
+                  className="mt-4 hidden grid-cols-[minmax(0,2fr)_minmax(0,3fr)_5rem_4rem] gap-x-4 border-b border-slate-200 dark:border-slate-800 px-2 pb-2 text-xs font-medium text-slate-500 dark:text-slate-400 sm:grid"
+                  aria-hidden="true"
+                >
+                  <span className="pl-6">{dim.label}</span>
+                  <span>Share of clicks</span>
+                  <span className="text-right">Clicks</span>
+                  <span className="text-right">Links</span>
+                </div>
+                <ul className="mt-2 sm:mt-0" data-testid={`utm-groups-${dimension}`}>
+                  {visible.map((g) => (
+                    <GroupRow
+                      key={g.value}
+                      dimension={dimension}
+                      group={g}
+                      total={dimTotal}
+                      expanded={expanded.has(g.value)}
+                      onToggle={() => toggle(g.value)}
+                    />
+                  ))}
+                </ul>
+
+                {groups.length > COLLAPSED_ROWS && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAll((v) => !v)}
+                    className="mt-3 text-sm font-medium text-indigo-600 dark:text-indigo-400 hover:text-indigo-500"
+                  >
+                    {showAll ? "Show top 10" : `Show all ${groups.length}`}
+                  </button>
+                )}
+              </>
+            )}
+          </section>
+        </>
       )}
     </div>
   );
