@@ -1,6 +1,7 @@
 package services
 
 import (
+	"sort"
 	"time"
 
 	"gofr.dev/pkg/gofr"
@@ -41,7 +42,17 @@ type StatsService struct {
 	rules  RuleStore
 	policy limits.Policy
 	usage  UsageReader
+
+	// directSource is the utm_source the resolver auto-tags onto clicks with
+	// no referrer (UTM_SELF_SOURCE, else SHORT_DOMAIN). The UTM analysis
+	// reports it as DirectSource; "" leaves source values untouched.
+	directSource string
 }
+
+// DirectSource is how the UTM analysis labels clicks that arrived with no
+// referrer. Outgoing URLs still carry the self-source brand, so destination
+// sites keep crediting the deployment; only ogtr's own report relabels it.
+const DirectSource = "direct"
 
 // NewStatsService wires a StatsService. policy supplies the analytics window
 // (wire limits.Unlimited{} unless the deployment supplies its own); usage
@@ -50,6 +61,14 @@ type StatsService struct {
 func NewStatsService(stats StatsStore, links LinkStore, rules RuleStore,
 	policy limits.Policy, usageReader UsageReader) *StatsService {
 	return &StatsService{stats: stats, links: links, rules: rules, policy: policy, usage: usageReader}
+}
+
+// WithDirectSource sets the self-source value the UTM analysis relabels as
+// DirectSource (wire the same value the ResolveService auto-tags with).
+func (s *StatsService) WithDirectSource(selfSource string) *StatsService {
+	s.directSource = selfSource
+
+	return s
 }
 
 // analyticsWindow fetches the org's Window and applies the viewable-events
@@ -325,10 +344,59 @@ func (s *StatsService) UTMAnalysis(ctx *gofr.Context, orgID, viewerID int64) (*m
 	}
 
 	return &models.UTMAnalysis{
-		SourceAnalysis:   source,
+		SourceAnalysis:   relabelDirect(source, s.directSource),
 		MediumAnalysis:   medium,
 		CampaignAnalysis: campaign,
 	}, nil
+}
+
+// relabelDirect renames the self-source value to DirectSource, merging any
+// row it then duplicates (same value and link — only possible if a link was
+// explicitly tagged "direct"), and keeps the store's order: clicks desc, then
+// value, then link id. Clicks from a page on the self-source host itself are
+// indistinguishable from direct traffic here and are relabeled too.
+func relabelDirect(rows []models.UTMCount, selfSource string) []models.UTMCount {
+	if selfSource == "" {
+		return rows
+	}
+
+	type key struct {
+		value  string
+		linkID int64
+	}
+
+	index := map[key]int{}
+	out := make([]models.UTMCount, 0, len(rows))
+
+	for _, r := range rows {
+		if r.UTMValue == selfSource {
+			r.UTMValue = DirectSource
+		}
+
+		k := key{r.UTMValue, r.LinkID}
+		if i, ok := index[k]; ok {
+			out[i].Clicks += r.Clicks
+
+			continue
+		}
+
+		index[k] = len(out)
+		out = append(out, r)
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Clicks != out[j].Clicks {
+			return out[i].Clicks > out[j].Clicks
+		}
+
+		if out[i].UTMValue != out[j].UTMValue {
+			return out[i].UTMValue < out[j].UTMValue
+		}
+
+		return out[i].LinkID < out[j].LinkID
+	})
+
+	return out
 }
 
 // resolveDateRange validates the YYYY-MM-DD pair and applies the default

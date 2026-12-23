@@ -83,13 +83,26 @@ function groupByValue(rows: UTMCount[]): ValueGroup[] {
   return sorted;
 }
 
-/** Display form of a value; device auto-tags read as the device name. */
-function displayValue(dimension: DimensionKey, value: string): { label: string; auto: boolean } {
+/** Source the server reports for clicks that arrived with no referrer. */
+const DIRECT_SOURCE = "direct";
+
+interface DisplayValue {
+  label: string;
+  /** Why the value is an auto-tag (badge tooltip); undefined = explicit. */
+  autoReason?: string;
+}
+
+/** Display form of a value; auto-tags read as plain words with a reason. */
+function displayValue(dimension: DimensionKey, value: string): DisplayValue {
   if (dimension === "medium" && value.startsWith(AUTO_MEDIUM_PREFIX)) {
-    return { label: value.slice(AUTO_MEDIUM_PREFIX.length), auto: true };
+    return { label: value.slice(AUTO_MEDIUM_PREFIX.length), autoReason: "Derived from the visitor's device" };
   }
 
-  return { label: value, auto: false };
+  if (dimension === "source" && value === DIRECT_SOURCE) {
+    return { label: "Direct", autoReason: "Clicks that arrived with no referrer" };
+  }
+
+  return { label: value };
 }
 
 /** Destination without scheme, "www." or query string — enough to recognise it. */
@@ -127,11 +140,11 @@ function StatTile({ label, value, detail }: { label: string; value: string; deta
   );
 }
 
-function AutoBadge() {
+function AutoBadge({ reason }: { reason: string }) {
   return (
     <span
       className="ml-2 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400 ring-1 ring-inset ring-slate-200 dark:ring-slate-700"
-      title="Derived automatically from the visitor's device"
+      title={reason}
     >
       auto
     </span>
@@ -162,7 +175,7 @@ function GroupRow({
   expanded: boolean;
   onToggle: () => void;
 }) {
-  const { label, auto } = displayValue(dimension, group.value);
+  const { label, autoReason } = displayValue(dimension, group.value);
   const linkCount = group.links.length;
 
   return (
@@ -190,7 +203,7 @@ function GroupRow({
           <span className="truncate font-medium text-slate-900 dark:text-white" title={group.value}>
             {label}
           </span>
-          {auto && <AutoBadge />}
+          {autoReason && <AutoBadge reason={autoReason} />}
         </span>
 
         {/* Share: bar on its own row on mobile, a column from sm up */}

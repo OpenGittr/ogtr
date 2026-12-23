@@ -137,11 +137,14 @@ func setup(app *gofr.App, o *options) error {
 	linkSvc := services.NewLinkService(linkStore, ruleStore, memberStore, domainStore, prefixStore, urlScanner,
 		policy, reserved, shortScheme, shortDomain, abuseContact)
 	ruleSvc := services.NewRuleService(ruleStore, linkStore)
+	selfSource := app.Config.GetOrDefault("UTM_SELF_SOURCE", shortDomain)
+
 	resolveSvc := services.NewResolveService(linkStore, clickStore, ruleStore, domainStore, prefixStore, locator,
-		guessThrottle, app.Config.GetOrDefault("UTM_SELF_SOURCE", shortDomain), shortDomain, abuseContact)
+		guessThrottle, selfSource, shortDomain, abuseContact)
 	reportSvc := services.NewReportService(linkStore, reportStore, reportLimiter)
 	rescanSvc := services.NewRescanService(linkStore, urlScanner)
-	statsSvc := services.NewStatsService(statsStore, linkStore, ruleStore, policy, usageStore)
+	statsSvc := services.NewStatsService(statsStore, linkStore, ruleStore, policy, usageStore).
+		WithDirectSource(selfSource)
 	apiKeySvc := services.NewAPIKeyService(apiKeyStore, policy)
 	// net.DefaultResolver is the production DNSResolver; tests substitute a
 	// mock behind the same interface — the verification code is identical.

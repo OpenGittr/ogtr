@@ -278,6 +278,9 @@ When a link has no explicit UTM parameters, they are inferred per click:
   `UTM_SELF_SOURCE` when set, else the deployment's `SHORT_DOMAIN`.
 - `utm_medium` — derived from the visitor's device type (e.g. `referrer by Mobile`).
 - Auto-tagged values are recorded in click stats and appended to the outbound destination URL.
+- The UTM analysis (§6.3) reports the direct-traffic source as `direct` (shown as "Direct"),
+  so the org's own report reads naturally; the outbound URL and stored clicks keep the
+  self-source value, so destination sites still credit the deployment.
 
 ### 6.3 UTM analysis
 

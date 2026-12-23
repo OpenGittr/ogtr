@@ -349,6 +349,35 @@ func TestStatsService_UTMAnalysis(t *testing.T) {
 	assert.Equal(t, campaign, got.CampaignAnalysis)
 }
 
+func TestStatsService_UTMAnalysis_RelabelsDirect(t *testing.T) {
+	svc, stats, _, _, ctx := newStatsService(t)
+	svc.WithDirectSource("ogtr.in")
+
+	// Store order: clicks desc. ogtr.in on link 9 merges with an explicit
+	// "direct" tag on the same link and moves to the top.
+	source := []models.UTMCount{
+		{UTMValue: "x", LinkID: 1, Clicks: 10},
+		{UTMValue: "ogtr.in", LinkID: 9, Clicks: 8},
+		{UTMValue: "ogtr.in", LinkID: 2, Clicks: 4},
+		{UTMValue: "direct", LinkID: 9, Clicks: 3},
+	}
+	medium := []models.UTMCount{{UTMValue: "ogtr.in", LinkID: 9, Clicks: 1}}
+
+	stats.EXPECT().UTMSourceCounts(gomock.Any(), int64(3), int64(7), unboundedSince).Return(source, nil)
+	stats.EXPECT().UTMMediumCounts(gomock.Any(), int64(3), int64(7), unboundedSince).Return(medium, nil)
+	stats.EXPECT().UTMCampaignCounts(gomock.Any(), int64(3), int64(7), unboundedSince).Return(nil, nil)
+
+	got, err := svc.UTMAnalysis(ctx, 3, 7)
+
+	require.NoError(t, err)
+	assert.Equal(t, []models.UTMCount{
+		{UTMValue: "direct", LinkID: 9, Clicks: 11},
+		{UTMValue: "x", LinkID: 1, Clicks: 10},
+		{UTMValue: "direct", LinkID: 2, Clicks: 4},
+	}, got.SourceAnalysis)
+	assert.Equal(t, medium, got.MediumAnalysis, "only the source dimension is relabeled")
+}
+
 func TestStatsService_UTMAnalysis_Errors(t *testing.T) {
 	tests := []struct {
 		desc  string
